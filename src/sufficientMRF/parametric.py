@@ -27,7 +27,6 @@ class IsingModel(BaseMRF):
         super().__init__()
         self._n_lambda = n_lambda
         self._cv = cv
-        self._penalty = 'l1'
         self._solver = 'saga'
         self._max_iter = max_iter
         self._n_jobs = n_jobs or cpu_count() - 1
@@ -80,13 +79,15 @@ class IsingModel(BaseMRF):
         """
         logger.info("Fitting Ising model...")
         # Load logistic regression model
-        model = LogRegcv(cv=self._cv, 
-                        max_iter=self._max_iter, 
-                        penalty=self._penalty,
-                        solver=self._solver, 
-                        n_jobs=self._n_jobs, 
-                        Cs=self._n_lambda
-        )
+        model = LogRegcv(
+                        cv=self._cv,
+                        max_iter=self._max_iter,
+                        l1_ratios=(1,),        # reemplaza penalty='l1'
+                        solver=self._solver,
+                        n_jobs=self._n_jobs,
+                        Cs=self._n_lambda,
+                        use_legacy_attributes=False  # silencia el warning de atributos
+                )
         
         # Create empty lists to store coefficients
         J_0, h_0 = [], []
