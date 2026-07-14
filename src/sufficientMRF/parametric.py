@@ -82,12 +82,13 @@ class IsingModel(BaseMRF):
         model = LogRegcv(
                         cv=self._cv,
                         max_iter=self._max_iter,
-                        l1_ratios=(1,),        # reemplaza penalty='l1'
+                        l1_ratios=(1,),     
                         solver=self._solver,
                         n_jobs=self._n_jobs,
                         Cs=self._n_lambda,
-                        use_legacy_attributes=False  # silencia el warning de atributos
-                )
+                        use_legacy_attributes=False,
+                        scoring='neg_log_loss'
+                    )
         
         # Create empty lists to store coefficients
         J_0, h_0 = [], []
