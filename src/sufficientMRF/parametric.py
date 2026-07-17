@@ -104,6 +104,80 @@ class IsingModel(BaseMRF):
         
         return intercept, j0_refit, h_y_refit, jy_refit, active_J0, active_Jy
     
+    def _fit_node(self, idx, X, y_vals, model, max_retries=3):
+        """
+        Fit a single node with automatic retry on convergence failure 
+        or boundary lambda.
+        """
+        target = X[:, idx]
+        features = np.delete(X, idx, axis=1)
+        n_features = features.shape[1]
+        X_design = self._create_design_matrix(features, y_vals)
+        
+        current_model = model
+        
+        for attempt in range(max_retries):
+            with warnings.catch_warnings(record=True) as w:
+                warnings.simplefilter("always")
+                fit_ = current_model.fit(X_design, target)
+                
+                converged = not any(
+                    issubclass(warning.category, ConvergenceWarning) for warning in w
+                )
+            
+            best_C = float(fit_.C_) if np.isscalar(fit_.C_) else float(fit_.C_[0])
+            C_grid = fit_.Cs_
+            at_lower = np.isclose(best_C, C_grid.min())
+            at_upper = np.isclose(best_C, C_grid.max())
+            
+            if converged and not at_lower and not at_upper:
+                return fit_, n_features  # éxito
+            
+            # Log and prepare for retry
+            if not converged:
+                logger.warning(f"Nodo {idx} intento {attempt+1}: no convergió. "
+                            f"Aumentando max_iter a {current_model.max_iter * 2}.")
+                current_model = self._make_model(
+                    max_iter=current_model.max_iter * 2,
+                    Cs=current_model.Cs_
+                )
+            elif at_lower:
+                new_Cs = np.logspace(
+                    np.log10(C_grid.min()) - 2,
+                    np.log10(C_grid.max()),
+                    len(C_grid)
+                )
+                logger.warning(f"Nodo {idx} intento {attempt+1}: λ en extremo inferior. "
+                            f"Extendiendo grilla a [{new_Cs.min():.2e}, {new_Cs.max():.2e}].")
+                current_model = self._make_model(Cs=new_Cs)
+            elif at_upper:
+                new_Cs = np.logspace(
+                    np.log10(C_grid.min()),
+                    np.log10(C_grid.max()) + 2,
+                    len(C_grid)
+                )
+                logger.warning(f"Nodo {idx} intento {attempt+1}: λ en extremo superior. "
+                            f"Extendiendo grilla a [{new_Cs.min():.2e}, {new_Cs.max():.2e}].")
+                current_model = self._make_model(Cs=new_Cs)
+        
+        logger.warning(f"Nodo {idx}: no se resolvió tras {max_retries} intentos. "
+                    f"Usando último resultado disponible.")
+        return fit_, n_features
+
+
+    def _make_model(self, max_iter=None, Cs=None):
+        """Helper para instanciar LogisticRegressionCV con parámetros modificados."""
+        return LogRegcv(
+            cv=self._cv_strategy,
+            max_iter=max_iter or self._max_iter,
+            l1_ratios=(1,),
+            solver=self._solver,
+            n_jobs=self._n_jobs,
+            Cs=Cs if Cs is not None else self._Cs,
+            use_legacy_attributes=False,
+            scoring='neg_log_loss'
+        )
+        
     @property
     def coefs(self):
         """Get coefficients as attributes: model.coefs"""
@@ -149,44 +223,19 @@ class IsingModel(BaseMRF):
         nvars = X.shape[1]
         
         for idx in tqdm(range(nvars), desc="Training variables"):
-            # Prepare data for the model            
-            target = X[:, idx]
-            features = np.delete(X, idx, axis=1)
-            n_features = features.shape[1]
+            fit_, n_features = self._fit_node(idx, X, y_vals, self._make_model())
             
-            X_design = self._create_design_matrix(features, y_vals)
-            
-            # Fit model
-            with warnings.catch_warnings(record=True) as w:
-                warnings.simplefilter("always")
-                fit_ = model.fit(X_design, target)
-                
-                if any(issubclass(warning.category, ConvergenceWarning) for warning in w):
-                    logger.warning(f"Node {idx}: did not converge in {self._max_iter} iterations.")
-                
-                # check if the optimal λ is at the edge of the grid
-                best_lambda = fit_.C_[0]
-                lambda_grid = fit_.Cs_
-                if best_lambda == lambda_grid.min():
-                    logger.warning(f"Node {idx}: optimal λ is in the lower bound of the grid "
-                                f"(C={best_lambda:.2e}). Consider increasing n_lambda or reducing Cs.")
-                elif best_lambda == lambda_grid.max():
-                    logger.warning(f"Node {idx}: optimal λ is in the upper bound of the grid "
-                                f"(C={best_lambda:.2e}). Consider increasing n_lambda or expanding Cs.")
-            
-            # Store coefficients
             h_0.append(fit_.intercept_[0])
             j0 = fit_.coef_[0, :n_features]
             j0 = np.insert(j0, idx, 0)
             J_0.append(j0)
-
-            if y is not None:
-                h_y.append(fit_.coef_[0, n_features])
-                jy = fit_.coef_[0, n_features + 1:]
-                jy = np.insert(jy, idx, 0)
-                J_y.append(jy)
-                
-        logger.info("Training completed successfully.")
+            
+            h_y.append(fit_.coef_[0, n_features])
+            jy = fit_.coef_[0, n_features + 1:]
+            jy = np.insert(jy, idx, 0)
+            J_y.append(jy)
+                        
+            logger.info("Training completed successfully.")
 
         # Store coefficients and make J_0 and J_y symmetric according to criterion
         J0_conserv  = self._make_symmetric(np.vstack(J_0), criterion='min')
