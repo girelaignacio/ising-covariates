@@ -224,7 +224,7 @@ class IsingModel(BaseMRF):
             jy = np.insert(jy, idx, 0)
             J_y.append(jy)
                         
-            logger.info("Training completed successfully.")
+        logger.info("Training completed successfully.")
 
         # Store coefficients and make J_0 and J_y symmetric according to criterion
         J0_conserv  = self._make_symmetric(np.vstack(J_0), criterion='min')
