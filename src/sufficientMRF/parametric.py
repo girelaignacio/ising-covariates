@@ -1,8 +1,12 @@
 # src/sufficientMRF/parametric.py
+import warnings
 import numpy as np
 import pandas as pd
+from sklearn.exceptions import ConvergenceWarning
 from sklearn.linear_model import LogisticRegressionCV as LogRegcv
+from sklearn.linear_model import LogisticRegression
 from multiprocessing import cpu_count
+from sklearn.model_selection import StratifiedKFold
 from tqdm import tqdm
 from .base import BaseMRF
 
@@ -13,15 +17,16 @@ logger = logging.getLogger(__name__)
 
 class IsingModel(BaseMRF):
     
-    def __init__(self, n_lambda: int = 70, cv: int = 10, max_iter: int = 1000, n_jobs = None):
+    def __init__(self, n_lambda: int = 70, cv: int = 5, max_iter: int = 2000, n_jobs = None, Cs = None):
         """
         Initialize the Sparse Ising model with covariates
 
         Args:
             n_lambda (int, optional): number of lambda values. Defaults to 70.
-            cv (int, optional): number of cross-validation folds. Defaults to 10.
-            max_iter (int, optional): maximum number of iterations for the solver. Defaults to 1000.
+            cv (int, optional): number of cross-validation folds. Defaults to 5.
+            max_iter (int, optional): maximum number of iterations for the solver. Defaults to 2000.
             n_jobs (optional): number of parallel jobs. Defaults to None.
+            Cs (array-like, optional): List of lambda values to try. Defaults to None.
         """
         # Model estimation attributes
         super().__init__()
@@ -30,6 +35,7 @@ class IsingModel(BaseMRF):
         self._solver = 'saga'
         self._max_iter = max_iter
         self._n_jobs = n_jobs or cpu_count() - 1
+        self._Cs = Cs if Cs is not None else n_lambda
         
         self._coefs = None
 
@@ -58,6 +64,45 @@ class IsingModel(BaseMRF):
             return np.where(np.abs(matrix) <= np.abs(m_t), matrix, m_t)
         else:
             return np.where(np.abs(matrix) >= np.abs(m_t), matrix, m_t)
+        
+    def _refit_node(self, idx: int, X: np.ndarray, y_vals: np.ndarray,
+                graph_J0: np.ndarray, graph_Jy: np.ndarray) -> tuple:
+        """
+        Refit node idx with unpenalized logistic regression using only
+        the neighbors selected by the penalized model.
+        """
+        target = X[:, idx]
+        
+        # Active neighbors in J_0 and J_y for this node
+        active_J0 = np.where(graph_J0[idx])[0]   # columnas activas en X
+        active_Jy = np.where(graph_Jy[idx])[0]   # columnas activas en interacciones X*Y
+        
+        # Rebuild design matrix with only active features and interactions
+        features_active = X[:, active_J0] if len(active_J0) > 0 else np.empty((len(X), 0))
+        
+        parts = [features_active, y_vals]  # Y siempre entra
+        if len(active_Jy) > 0:
+            parts.append(X[:, active_Jy] * y_vals)
+        
+        X_refit = np.hstack(parts)
+        
+        if X_refit.shape[1] == 0:
+            # Isolated node: intercept only
+            return 0.0, np.zeros(len(active_J0)), 0.0, np.zeros(len(active_Jy))
+        
+        model_ols = LogisticRegression(penalty=None, solver='lbfgs', max_iter=self._max_iter,
+                                    fit_intercept=True)
+        model_ols.fit(X_refit, target)
+        
+        coef = model_ols.coef_[0]
+        intercept = model_ols.intercept_[0]
+        
+        n_J0 = len(active_J0)
+        j0_refit  = coef[:n_J0]
+        h_y_refit = coef[n_J0]          # coef Y
+        jy_refit  = coef[n_J0 + 1:]    # coefs X*Y 
+        
+        return intercept, j0_refit, h_y_refit, jy_refit, active_J0, active_Jy
     
     @property
     def coefs(self):
@@ -79,13 +124,16 @@ class IsingModel(BaseMRF):
         """
         logger.info("Fitting Ising model...")
         # Load logistic regression model
+        
+        cv_strategy = StratifiedKFold(n_splits=self._cv, shuffle=True, random_state=42)
+        
         model = LogRegcv(
-                        cv=self._cv,
+                        cv=cv_strategy,
                         max_iter=self._max_iter,
                         l1_ratios=(1,),     
                         solver=self._solver,
                         n_jobs=self._n_jobs,
-                        Cs=self._n_lambda,
+                        Cs=self._Cs,
                         use_legacy_attributes=False,
                         scoring='neg_log_loss'
                     )
@@ -109,7 +157,22 @@ class IsingModel(BaseMRF):
             X_design = self._create_design_matrix(features, y_vals)
             
             # Fit model
-            fit_ = model.fit(X_design, target)
+            with warnings.catch_warnings(record=True) as w:
+                warnings.simplefilter("always")
+                fit_ = model.fit(X_design, target)
+                
+                if any(issubclass(warning.category, ConvergenceWarning) for warning in w):
+                    logger.warning(f"Node {idx}: did not converge in {self._max_iter} iterations.")
+                
+                # check if the optimal λ is at the edge of the grid
+                best_lambda = fit_.C_[0]
+                lambda_grid = fit_.Cs_
+                if best_lambda == lambda_grid.min():
+                    logger.warning(f"Node {idx}: optimal λ is in the lower bound of the grid "
+                                f"(C={best_lambda:.2e}). Consider increasing n_lambda or reducing Cs.")
+                elif best_lambda == lambda_grid.max():
+                    logger.warning(f"Node {idx}: optimal λ is in the upper bound of the grid "
+                                f"(C={best_lambda:.2e}). Consider increasing n_lambda or expanding Cs.")
             
             # Store coefficients
             h_0.append(fit_.intercept_[0])
@@ -126,24 +189,44 @@ class IsingModel(BaseMRF):
         logger.info("Training completed successfully.")
 
         # Store coefficients and make J_0 and J_y symmetric according to criterion
-        self._coefs_conserv = {'J_0': self._make_symmetric(np.vstack(J_0), criterion = 'min'),
-                        'h_0': np.vstack(h_0)}
-        self._graph_conserv  = self._coefs_conserv['J_0']  != 0
+        J0_conserv  = self._make_symmetric(np.vstack(J_0), criterion='min')
+        J0_nconserv = self._make_symmetric(np.vstack(J_0), criterion='max')
+        Jy_conserv  = self._make_symmetric(np.vstack(J_y), criterion='min')
+        Jy_nconserv = self._make_symmetric(np.vstack(J_y), criterion='max')
+
+        # --- Refit unpenalized model on selected graph ---
+        logger.info("Refitting unpenalized model on selected graph...")
         
-        self._coefs_nconserv = {'J_0': self._make_symmetric(np.vstack(J_0), criterion = 'max'),
-                        'h_0': np.vstack(h_0)}
-        self._graph_nconserv = self._coefs_nconserv['J_0'] != 0
+        for criterion, graph_J0, graph_Jy in [
+            ('min',  J0_conserv,  Jy_conserv),
+            ('max',  J0_nconserv, Jy_nconserv)
+        ]:
+            J0_refit = np.zeros_like(graph_J0, dtype=float)
+            Jy_refit = np.zeros_like(graph_Jy, dtype=float)
+            h0_refit = np.zeros(nvars)
+            hy_refit = np.zeros(nvars)
 
-        if y is not None:
-            self._coefs_conserv['J_y'] = self._make_symmetric(np.vstack(J_y), criterion = 'min')
-            self._coefs_conserv['h_y'] = np.vstack(h_y)
-            self._graph_conserv  = (self._coefs_conserv['J_0']  + self._coefs_conserv['J_y'])  != 0
+            for idx in tqdm(range(nvars), desc=f"Refitting ({criterion})"):
+                intercept, j0, hy, jy, active_J0, active_Jy = \
+                    self._refit_node(idx, X, y_vals, graph_J0, graph_Jy)
+                
+                h0_refit[idx] = intercept
+                J0_refit[idx, active_J0] = j0
+                hy_refit[idx] = hy
+                Jy_refit[idx, active_Jy] = jy
 
+            coefs = {
+                'J_0': J0_refit,
+                'h_0': h0_refit.reshape(-1, 1),
+                'J_y': Jy_refit,
+                'h_y': hy_refit.reshape(-1, 1)
+            }
 
-            self._coefs_nconserv['J_y'] = self._make_symmetric(np.vstack(J_y), criterion = 'max')
-            self._coefs_nconserv['h_y'] = np.vstack(h_y)
-            self._graph_nconserv = (self._coefs_nconserv['J_0'] + self._coefs_nconserv['J_y']) != 0            
-        
+            if criterion == 'min':
+                self._coefs_conserv  = coefs
+            else:
+                self._coefs_nconserv = coefs
+
         self._is_fitted = True
         
         return self
