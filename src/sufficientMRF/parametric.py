@@ -109,7 +109,7 @@ class IsingModel(BaseMRF):
         
         return intercept, j0_refit, h_y_refit, jy_refit, active_J0, active_Jy
     
-    def _fit_node(self, idx, X, y_vals, model, max_retries=3):
+    def _fit_node(self, idx, X, y_vals, model, max_retries=5):
         """
         Fit a single node with automatic retry on convergence failure 
         or boundary lambda.
@@ -140,8 +140,8 @@ class IsingModel(BaseMRF):
             
             # Log and prepare for retry
             if not converged:
-                logger.warning(f"Nodo {idx} intento {attempt+1}: no convergió. "
-                            f"Aumentando max_iter a {current_model.max_iter * 2}.")
+                logger.warning(f"Node {idx} attempt {attempt+1}: did not converge. "
+                            f"Increasing max_iter to {current_model.max_iter * 2}.")
                 current_model = self._make_model(
                     max_iter=current_model.max_iter * 2,
                     Cs=current_model.Cs_
@@ -152,8 +152,8 @@ class IsingModel(BaseMRF):
                     np.log10(C_grid.max()),
                     len(C_grid)
                 )
-                logger.warning(f"Nodo {idx} intento {attempt+1}: λ en extremo inferior. "
-                            f"Extendiendo grilla a [{new_Cs.min():.2e}, {new_Cs.max():.2e}].")
+                logger.warning(f"Node {idx} attempt {attempt+1}: λ in lower bound. "
+                            f"Extending grid to [{new_Cs.min():.2e}, {new_Cs.max():.2e}].")
                 current_model = self._make_model(Cs=new_Cs)
             elif at_upper:
                 new_Cs = np.logspace(
@@ -161,12 +161,12 @@ class IsingModel(BaseMRF):
                     np.log10(C_grid.max()) + 2,
                     len(C_grid)
                 )
-                logger.warning(f"Nodo {idx} intento {attempt+1}: λ en extremo superior. "
-                            f"Extendiendo grilla a [{new_Cs.min():.2e}, {new_Cs.max():.2e}].")
+                logger.warning(f"Node {idx} attempt {attempt+1}: λ in upper bound. "
+                            f"Extending grid to [{new_Cs.min():.2e}, {new_Cs.max():.2e}].")
                 current_model = self._make_model(Cs=new_Cs)
         
-        logger.warning(f"Nodo {idx}: no se resolvió tras {max_retries} intentos. "
-                    f"Usando último resultado disponible.")
+        logger.warning(f"Node {idx}: did not resolve after {max_retries} attempts. "
+                    f"Using last available result.")
         return fit_, n_features
 
 
@@ -249,7 +249,7 @@ class IsingModel(BaseMRF):
             h0_refit = np.zeros(nvars)
             hy_refit = np.zeros(nvars)
 
-            for idx in tqdm(range(nvars), desc=f"Refitting ({criterion})", mininterval=0):
+            for idx in range(nvars):
                 intercept, j0, hy, jy, active_J0, active_Jy = \
                     self._refit_node(idx, X, y_vals, graph_J0, graph_Jy)
                 
