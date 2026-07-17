@@ -90,8 +90,13 @@ class IsingModel(BaseMRF):
             # Isolated node: intercept only
             return 0.0, np.zeros(len(active_J0)), 0.0, np.zeros(len(active_Jy))
         
-        model_ols = LogisticRegression(penalty=None, solver='lbfgs', max_iter=self._max_iter,
-                                    fit_intercept=True)
+        model_ols = LogisticRegression(
+                        C=np.inf,           # equivalent to no regularization
+                        l1_ratio=0,
+                        solver='lbfgs', 
+                        max_iter=self._max_iter,
+                        fit_intercept=True
+                    )
         model_ols.fit(X_refit, target)
         
         coef = model_ols.coef_[0]
@@ -244,7 +249,7 @@ class IsingModel(BaseMRF):
             h0_refit = np.zeros(nvars)
             hy_refit = np.zeros(nvars)
 
-            for idx in tqdm(range(nvars), desc=f"Refitting ({criterion})"):
+            for idx in tqdm(range(nvars), desc=f"Refitting ({criterion})", mininterval=0):
                 intercept, j0, hy, jy, active_J0, active_Jy = \
                     self._refit_node(idx, X, y_vals, graph_J0, graph_Jy)
                 
