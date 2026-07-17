@@ -199,18 +199,7 @@ class IsingModel(BaseMRF):
         logger.info("Fitting Ising model...")
         # Load logistic regression model
         
-        cv_strategy = StratifiedKFold(n_splits=self._cv, shuffle=True, random_state=42)
-        
-        model = LogRegcv(
-                        cv=cv_strategy,
-                        max_iter=self._max_iter,
-                        l1_ratios=(1,),     
-                        solver=self._solver,
-                        n_jobs=self._n_jobs,
-                        Cs=self._Cs,
-                        use_legacy_attributes=False,
-                        scoring='neg_log_loss'
-                    )
+        self._cv_strategy = StratifiedKFold(n_splits=self._cv, shuffle=True, random_state=42)    
         
         # Create empty lists to store coefficients
         J_0, h_0 = [], []
