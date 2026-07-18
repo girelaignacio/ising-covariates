@@ -15,6 +15,7 @@ class MarkovNetwork:
 
     def fit(self, X, y=None):
         self.model.fit(X, y)
+        
         return self
     
     def sdr(self, X, y=None):

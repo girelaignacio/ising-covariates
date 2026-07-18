@@ -1,376 +1,454 @@
 # src/sufficientMRF/parametric.py
-import warnings
 import numpy as np
-import pandas as pd
-from sklearn.exceptions import ConvergenceWarning
-from sklearn.linear_model import LogisticRegressionCV as LogRegcv
+import logging
 from sklearn.linear_model import LogisticRegression
-from multiprocessing import cpu_count
-from sklearn.model_selection import StratifiedKFold
+from sklearn.model_selection import StratifiedShuffleSplit
 from tqdm import tqdm
+from multiprocessing import cpu_count
+import warnings
+from sklearn.exceptions import ConvergenceWarning
 from .base import BaseMRF
 
-import logging
-# Basic logging configuration
-logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s')
 logger = logging.getLogger(__name__)
-
 class IsingModel(BaseMRF):
-    
-    def __init__(self, n_lambda: int = 70, cv: int = 5, max_iter: int = 2000, n_jobs = None, Cs = None):
+    def __init__(self, n_lambda: int = 25, cv: int = None, max_iter: int = 2000, n_jobs = None, Ls = None):
         """
         Initialize the Sparse Ising model with covariates
 
         Args:
-            n_lambda (int, optional): number of lambda values. Defaults to 70.
+            n_lambda (int, optional): number of lambda values. Defaults to 25.
             cv (int, optional): number of cross-validation folds. Defaults to 5.
             max_iter (int, optional): maximum number of iterations for the solver. Defaults to 2000.
             n_jobs (optional): number of parallel jobs. Defaults to None.
-            Cs (array-like, optional): List of lambda values to try. Defaults to None.
+            Ls (array-like, optional): List of lambda values to try. Defaults to None.
         """
         # Model estimation attributes
         super().__init__()
         self._n_lambda = n_lambda
         self._cv = cv
-        self._solver = 'saga'
         self._max_iter = max_iter
         self._n_jobs = n_jobs or cpu_count() - 1
-        self._Cs = Cs if Cs is not None else n_lambda
+        self._Ls = Ls if Ls is not None else n_lambda
         
         self._coefs = None
-
-    def _create_design_matrix(self, features, y = None) -> np.ndarray:
-        """Create design matrix with interactions between features and covariates if any"""
-        if y is None:
-            return features # Only features, no covariates
-        
-        # If there are covariates, create interaction terms
-        interactions = features * y
-        return np.hstack((features, y, interactions))
-        
-    def _make_symmetric(self, matrix: np.ndarray, criterion: str = 'min') -> np.ndarray:
-        """
-        Converts a matrix into a symmetric one according to a criterion
-
-        Args:
-            matrix (np.ndarray): square matrix to be symmetrized
-            criterion (str, optional): symmetric according to a criterion. Defaults to 'min'.
-
-        Returns:
-            np.ndarray: symmetric matrix
-        """
-        m_t = matrix.T
-        if criterion == 'min':
-            return np.where(np.abs(matrix) <= np.abs(m_t), matrix, m_t)
-        else:
-            return np.where(np.abs(matrix) >= np.abs(m_t), matrix, m_t)
-        
-    def _refit_node(self, idx: int, X: np.ndarray, y_vals: np.ndarray,
-                graph_J0: np.ndarray, graph_Jy: np.ndarray) -> tuple:
-        """
-        Refit node idx with unpenalized logistic regression using only
-        the neighbors selected by the penalized model.
-        """
-        target = X[:, idx]
-        
-        # Active neighbors in J_0 and J_y for this node
-        active_J0 = np.where(graph_J0[idx])[0]   # columnas activas en X
-        active_Jy = np.where(graph_Jy[idx])[0]   # columnas activas en interacciones X*Y
-        
-        # Rebuild design matrix with only active features and interactions
-        features_active = X[:, active_J0] if len(active_J0) > 0 else np.empty((len(X), 0))
-        
-        parts = [features_active, y_vals]  # Y siempre entra
-        if len(active_Jy) > 0:
-            parts.append(X[:, active_Jy] * y_vals)
-        
-        X_refit = np.hstack(parts)
-        
-        if X_refit.shape[1] == 0:
-            # Isolated node: intercept only
-            return 0.0, np.zeros(len(active_J0)), 0.0, np.zeros(len(active_Jy))
-        
-        model_ols = LogisticRegression(
-                        C=np.inf,           # equivalent to no regularization
-                        l1_ratio=0,
-                        solver='lbfgs', 
-                        max_iter=self._max_iter,
-                        fit_intercept=True
-                    )
-        model_ols.fit(X_refit, target)
-        
-        coef = model_ols.coef_[0]
-        intercept = model_ols.intercept_[0]
-        
-        n_J0 = len(active_J0)
-        j0_refit  = coef[:n_J0]
-        h_y_refit = coef[n_J0]          # coef Y
-        jy_refit  = coef[n_J0 + 1:]    # coefs X*Y 
-        
-        return intercept, j0_refit, h_y_refit, jy_refit, active_J0, active_Jy
     
-    def _fit_node(self, idx, X, y_vals, model, max_retries=5):
+    def fit(self, X, y, n_folds: int = None, lambda_grid=None, 
+            auto_expand_lambda=True, max_retries=3):
         """
-        Fit a single node with automatic retry on convergence failure 
-        or boundary lambda.
+        Fit Ising model using Chen-Levina approach with replicas and validtune.
+        
+        Args:
+            X: (n, p) DataFrame or array with binary features
+            y: (n,) or (n,1) Series or array with binary covariate
+            n_folds: number of cross-validation folds.
+            lambda_grid: grid of C values (inverse of lambda).
+                        If None, uses exponential grid [1e-4, 1e0]
+            auto_expand_lambda: if True, automatically expands grid if optimal lambda
+                                falls on boundary
+            max_retries: max retries if lambda is on boundary
         """
-        target = X[:, idx]
-        features = np.delete(X, idx, axis=1)
-        n_features = features.shape[1]
-        X_design = self._create_design_matrix(features, y_vals)
+        logger.info("Fitting Ising model with Chen-Levina approach...")
         
-        current_model = model
+        # Convert to numpy
+        X_vals = X.values if hasattr(X, 'values') else np.asarray(X)
+        y_vals = y.values.reshape(-1, 1) if hasattr(y, 'values') else np.asarray(y).reshape(-1, 1)
         
-        for attempt in range(max_retries):
-            with warnings.catch_warnings(record=True) as w:
-                warnings.simplefilter("always")
-                fit_ = current_model.fit(X_design, target)
-                
-                converged = not any(
-                    issubclass(warning.category, ConvergenceWarning) for warning in w
-                )
-            
-            best_C = float(fit_.C_) if np.isscalar(fit_.C_) else float(fit_.C_[0])
-            C_grid = fit_.Cs_
-            at_lower = np.isclose(best_C, C_grid.min())
-            at_upper = np.isclose(best_C, C_grid.max())
-            
-            if converged and not at_lower and not at_upper:
-                return fit_, n_features  # éxito
-            
-            # Log and prepare for retry
-            if not converged:
-                logger.warning(f"Node {idx} attempt {attempt+1}: did not converge. "
-                            f"Increasing max_iter to {current_model.max_iter * 2}.")
-                current_model = self._make_model(
-                    max_iter=current_model.max_iter * 2,
-                    Cs=current_model.Cs_
-                )
-            elif at_lower:
-                new_Cs = np.logspace(
-                    np.log10(C_grid.min()) - 2,
-                    np.log10(C_grid.max()),
-                    len(C_grid)
-                )
-                logger.warning(f"Node {idx} attempt {attempt+1}: λ in lower bound. "
-                            f"Extending grid to [{new_Cs.min():.2e}, {new_Cs.max():.2e}].")
-                current_model = self._make_model(Cs=new_Cs)
-            elif at_upper:
-                new_Cs = np.logspace(
-                    np.log10(C_grid.min()),
-                    np.log10(C_grid.max()) + 2,
-                    len(C_grid)
-                )
-                logger.warning(f"Node {idx} attempt {attempt+1}: λ in upper bound. "
-                            f"Extending grid to [{new_Cs.min():.2e}, {new_Cs.max():.2e}].")
-                current_model = self._make_model(Cs=new_Cs)
+        n, p = X_vals.shape
+        q = y_vals.shape[1]
         
-        logger.warning(f"Node {idx}: did not resolve after {max_retries} attempts. "
-                    f"Using last available result.")
-        return fit_, n_features
-
-
-    def _make_model(self, max_iter=None, Cs=None):
-        """Helper para instanciar LogisticRegressionCV con parámetros modificados."""
-        return LogRegcv(
-            cv=self._cv_strategy,
-            max_iter=max_iter or self._max_iter,
-            l1_ratios=(1,),
-            solver=self._solver,
-            n_jobs=self._n_jobs,
-            Cs=Cs if Cs is not None else self._Cs,
-            use_legacy_attributes=False,
-            scoring='neg_log_loss'
+        # --- 1. Adaptive number of folds ---
+        if n_folds is None:
+            n_folds = max(5, min(10, n // 500))
+        logger.info(f"Using {n_folds} disjoint data folds (n={n})")
+        
+        # --- 2. Create disjoint stratified folds ---
+        X_folds, y_folds = self._create_balanced_folds(
+            X_vals, y_vals, n_folds
         )
         
-    @property
-    def coefs(self):
-        """Get coefficients as attributes: model.coefs"""
-        if self._coefs is None:
-            logger.warning("The model has not been fitted yet. Call .fit() first.")
-        return self._coefs
-    
-    def fit(self, X: pd.DataFrame, y: pd.DataFrame = None):
-        """
-        Fit Ising model with covariates using logistic regression with L1 penalty
+        # --- 3. Lambda grid ---
+        lambda_grid = self._Ls if isinstance(self._Ls, (list, np.ndarray)) else None
+        if lambda_grid is None:
+            lambda_grid = self._create_lambda_grid(L=self._n_lambda)
+        C_grid = 1.0 / lambda_grid  # Convert to C (inverse of lambda)
+        L = len(C_grid)
         
-        Args:
-            X (pd.DataFrame): DataFrame with binary variables (0/1)
-            y (pd.DataFrame): DataFrame with covariates (preferably binary)
+        logger.info(f"Lambda grid: {len(lambda_grid)} values "
+                f"[{lambda_grid.min():.2e}, {lambda_grid.max():.2e}]")
+        
+        # --- 4. Fit solution path for each fold ---
+        # Shape: (n_features_per_node, L, n_folds, p)
+        gamma_mat = self._fit_all_folds(
+            X_folds, y_folds, p, q, C_grid
+        )
+        
+        # --- 5. Validtune: choose lambda ---
+        lambda_opt_idx, likeli = self._validtune_select(
+            X_folds, y_folds, gamma_mat, p, q
+        )
+        
+        # Check if lambda is at boundary
+        retry_count = 0
+        while (lambda_opt_idx == 0 or lambda_opt_idx == L - 1) and \
+                auto_expand_lambda and retry_count < max_retries:
             
-        Returns:
-            Ising: Fitted Ising model with covariates
-        """
-        logger.info("Fitting Ising model...")
-        # Load logistic regression model
-        
-        self._cv_strategy = StratifiedKFold(n_splits=self._cv, shuffle=True, random_state=42)    
-        
-        # Create empty lists to store coefficients
-        J_0, h_0 = [], []
-        J_y, h_y = ([], []) if y is not None else (None, None)
-        
-        # Fit a logistic regression for each variable
-        X = X.values
-        y_vals = y.values.reshape(-1, 1) if y is not None else None
-
-        nvars = X.shape[1]
-        
-        for idx in tqdm(range(nvars), desc="Training variables"):
-            fit_, n_features = self._fit_node(idx, X, y_vals, self._make_model())
+            logger.warning(
+                f"Lambda optimal at boundary (idx={lambda_opt_idx}/{L-1}). "
+                f"Expanding grid and retrying (attempt {retry_count + 1}/{max_retries})..."
+            )
             
-            h_0.append(fit_.intercept_[0])
-            j0 = fit_.coef_[0, :n_features]
-            j0 = np.insert(j0, idx, 0)
-            J_0.append(j0)
+            # Expand grid
+            lambda_grid = self._expand_lambda_grid(
+                lambda_grid, direction='both' if lambda_opt_idx == 0 else 'upper'
+            )
+            C_grid = 1.0 / lambda_grid
+            L = len(C_grid)
             
-            h_y.append(fit_.coef_[0, n_features])
-            jy = fit_.coef_[0, n_features + 1:]
-            jy = np.insert(jy, idx, 0)
-            J_y.append(jy)
-                        
-        logger.info("Training completed successfully.")
-
-        # Store coefficients and make J_0 and J_y symmetric according to criterion
-        J0_conserv  = self._make_symmetric(np.vstack(J_0), criterion='min')
-        J0_nconserv = self._make_symmetric(np.vstack(J_0), criterion='max')
-        Jy_conserv  = self._make_symmetric(np.vstack(J_y), criterion='min')
-        Jy_nconserv = self._make_symmetric(np.vstack(J_y), criterion='max')
-
-        # --- Refit unpenalized model on selected graph ---
-        logger.info("Refitting unpenalized model on selected graph...")
+            # Refit solution path
+            gamma_mat = self._fit_all_folds(
+                X_folds, y_folds, p, q, C_grid
+            )
+            
+            # Revalidate
+            lambda_opt_idx, likeli = self._validtune_select(
+                X_folds, y_folds, gamma_mat, p, q
+            )
+            
+            retry_count += 1
         
-        for criterion, graph_J0, graph_Jy in [
-            ('min',  J0_conserv,  Jy_conserv),
-            ('max',  J0_nconserv, Jy_nconserv)
-        ]:
-            J0_refit = np.zeros_like(graph_J0, dtype=float)
-            Jy_refit = np.zeros_like(graph_Jy, dtype=float)
-            h0_refit = np.zeros(nvars)
-            hy_refit = np.zeros(nvars)
-
-            for idx in range(nvars):
-                intercept, j0, hy, jy, active_J0, active_Jy = \
-                    self._refit_node(idx, X, y_vals, graph_J0, graph_Jy)
-                
-                h0_refit[idx] = intercept
-                J0_refit[idx, active_J0] = j0
-                hy_refit[idx] = hy
-                Jy_refit[idx, active_Jy] = jy
-
-            coefs = {
-                'J_0': J0_refit,
-                'h_0': h0_refit.reshape(-1, 1),
-                'J_y': Jy_refit,
-                'h_y': hy_refit.reshape(-1, 1)
-            }
-
-            if criterion == 'min':
-                self._coefs_conserv  = coefs
-            else:
-                self._coefs_nconserv = coefs
-
+        if lambda_opt_idx == 0 or lambda_opt_idx == L - 1:
+            logger.warning(
+                f"Could not find interior optimum after {max_retries} attempts. "
+                f"Using boundary lambda (idx={lambda_opt_idx})."
+            )
+        
+        lambda_opt = lambda_grid[lambda_opt_idx]
+        C_opt = C_grid[lambda_opt_idx]
+        logger.info(f"Optimal lambda: {lambda_opt:.2e} (C={C_opt:.2e}, idx={lambda_opt_idx})")
+        
+        # --- 6. Extract penalized coefficients at optimal lambda ---
+        J_0_penalized, J_y_penalized, h_0_penalized, h_y_penalized = \
+            self._extract_coefficients_at_lambda(
+                gamma_mat, lambda_opt_idx, p, q
+            )
+        
+        # --- 7. Determine graph from penalized coefficients ---
+        graph_conserv  = (J_0_penalized + J_y_penalized) != 0
+        graph_nconserv = (J_0_penalized + J_y_penalized) != 0  # For now, same as conserv
+        # (symmetrization happens in refit)
+        
+        # --- 8. Refit without penalization on selected graph ---
+        J_0_refit, J_y_refit, h_0_refit, h_y_refit = \
+            self._refit_unpenalized(
+                X_vals, y_vals, p, q, graph_conserv
+            )
+        
+        # --- 9. Symmetrize and store coefficients ---
+        self._coefs_conserv = {
+            'J_0': self._make_symmetric(J_0_refit, criterion='min'),
+            'J_y': self._make_symmetric(J_y_refit, criterion='min'),
+            'h_0': h_0_refit.reshape(-1, 1),
+            'h_y': h_y_refit.reshape(-1, 1)
+        }
+        
+        self._coefs_nconserv = {
+            'J_0': self._make_symmetric(J_0_refit, criterion='max'),
+            'J_y': self._make_symmetric(J_y_refit, criterion='max'),
+            'h_0': h_0_refit.reshape(-1, 1),
+            'h_y': h_y_refit.reshape(-1, 1)
+        }
+        
+        self._graph_conserv  = (self._coefs_conserv['J_0']  + self._coefs_conserv['J_y'])  != 0
+        self._graph_nconserv = (self._coefs_nconserv['J_0'] + self._coefs_nconserv['J_y']) != 0
+        
         self._is_fitted = True
+        logger.info("Training completed successfully.")
         
         return self
     
-    def predict(self, X: pd.DataFrame, level: str = 'global',
-            criterion: str = 'conserv') -> dict:
-        self._check_if_fitted()
-        
-        if criterion == 'conserv':
-            coefs = self._coefs_conserv
-            graph = self._graph_conserv
-            
-        elif criterion == 'nconserv':
-            coefs = self._coefs_nconserv
-            graph = self._coefs_nconserv
-        else:
-            raise ValueError("criterion must be either 'conserv' or 'nconserv'")
-
-        # Check if covariate effects parameters are not None
-        if 'J_y' not in coefs or 'h_y' not in coefs:
-            raise ValueError("SDR computation is only valid for models with covariates.")
-        
-        X_vals = X.values if hasattr(X, 'values') else np.asarray(X)
-        X_centered = X_vals - X_vals.mean(axis=0)
+    # ========== Helper methods ========== #
     
-        h_y = coefs['h_y'].flatten()   # (p,)
-        J_y = coefs['J_y']             # (p, p)
+    def _create_balanced_folds(self, X, y, n_folds, random_state=42):
+        """Create K disjoint stratified folds."""
+        S = StratifiedShuffleSplit(
+            n_splits=n_folds,
+            train_size=1/n_folds,
+            random_state=random_state
+        )
         
-        return self._predict_from_params(X_centered, graph, h_y, J_y, level)
+        folds_X, folds_y = [], []
         
-    def _predict_from_params(self, X: np.ndarray, graph: np.ndarray,
-                        h_y: np.ndarray, J_y: np.ndarray,
-                        level: str) -> dict:
+        for train_idx, _ in S.split(X, y[:, 0]):
+            folds_X.append(X[train_idx])
+            folds_y.append(y[train_idx])
+        
+        return folds_X, folds_y
+    
+    def _create_lambda_grid(self, L=25):
+        """Create exponential lambda grid like MATLAB."""
+        lambda_max = 1.0
+        # lambda = lambda_max * 0.5^linspace(0, 7, L)
+        lambda_grid = lambda_max * (0.5 ** np.linspace(0, 7, L))
+        return lambda_grid[::-1]  # Reverse so strongest regularization last
+    
+    def _expand_lambda_grid(self, lambda_grid, direction='both', factor=2):
+        """Expand lambda grid if optimal lambda is at boundary."""
+        lambda_min = lambda_grid.min()
+        lambda_max = lambda_grid.max()
+        L_new = len(lambda_grid) + 10
+        
+        if direction == 'lower' or direction == 'both':
+            lambda_min = lambda_min / factor
+        
+        if direction == 'upper' or direction == 'both':
+            lambda_max = lambda_max * factor
+        
+        return np.logspace(np.log10(lambda_min), np.log10(lambda_max), L_new)
+    
+    def _create_design_matrix(self, X, y, exclude_node=None):
+        """
+        Create design matrix [X, y, X*y] excluding interactions for a specific node.
+        
+        If exclude_node=None, includes all.
+        """
         n, p = X.shape
+        q = y.shape[1]
         
-        # Ri[s, j] = θj* · xj  +  0.5 · Σ_{k ∈ N(j)} θjk · xj · xk
-        Ri = np.zeros((n, p))
+        # Start with X
+        parts = [X]
+        
+        # Add y
+        parts.append(y)
+        
+        # Add X*y (Kronecker-like: each column of X multiplied by each column of y)
         for j in range(p):
-            neighbors = np.where(graph[j])[0]
-            Ri[:, j] = h_y[j] * X[:, j]
-            for k in neighbors:
-                Ri[:, j] += 0.5 * J_y[j, k] * X[:, j] * X[:, k]
+            if exclude_node is None or j != exclude_node:
+                for k in range(q):
+                    parts.append((X[:, j] * y[:, k]).reshape(-1, 1))
         
-        R_global = Ri.sum(axis=1)  # (n,)
-        
-        if level == 'global':
-            return {'R': R_global, 'Ri': Ri}
-        
-        elif level == 'node':
-            return {'Ri': Ri, 'R': R_global}
-        
-        elif level == 'component':
-            components = self._get_connected_components(graph)
-            R_comp = np.stack(
-                [Ri[:, idx].sum(axis=1) for idx in components],
-                axis=1
-            )  # (n, K)
-            return {'R_components': R_comp, 'R': R_global,
-                    'Ri': Ri, 'components': components}
-        
-        else:
-            raise ValueError("level must be 'node', 'component' or 'global'")
-        
-    def _get_connected_components(self, graph: np.ndarray) -> list:
-        
-        p = graph.shape[0]
-        visited = np.zeros(p, dtype=bool)
-        components = []
-        
-        for i in range(p):
-            if not visited[i]:
-                stack, comp = [i], []
-                visited[i] = True
-                while stack:
-                    u = stack.pop()
-                    comp.append(u)
-                    for v in np.flatnonzero(graph[u]):
-                        if not visited[v]:
-                            visited[v] = True
-                            stack.append(v)
-                components.append(np.array(comp, dtype=int))
-        
-        return components   
+        return np.hstack(parts)
     
-    def _linear_component(self, X: pd.DataFrame, y: pd.DataFrame = None) -> np.ndarray:
-        """Compute linear components of the model."""
+    def _fit_all_folds(self, X_folds, y_folds, p, q, C_grid):
+        """Fit solution path for all folds and all nodes."""
+        K = len(X_folds)
+        L = len(C_grid)
         
-        # Check if model is fitted
-        self._check_if_fitted()
+        # Store coefficients: will be extracted per-node later
+        gamma_mat = {}
         
-        # Fit a logistic regression for each variable
-        X = X.values
-        y_vals = y.values.reshape(-1, 1) if y is not None else None
+        for k in tqdm(range(K), desc="Fitting folds"):
+            X_k = X_folds[k]
+            y_k = y_folds[k]
+            
+            for node_j in range(p):
+                coefs, intercepts = self._fit_solution_path_node(
+                    X_k, y_k, node_j, p, q, C_grid
+                )
+                
+                gamma_mat[(k, node_j)] = (coefs, intercepts)
         
-        if y is not None:
-            return np.einsum('ij,jk-> i', X, self._coefs['h_0']) + np.einsum('ij,jk-> i', X * y_vals, self._coefs['h_y']) + \
-                   np.einsum('ij,jk,ik-> i', X, self._coefs['J_0'], X) * 0.5 + \
-                   np.einsum('ij,jk,ik-> i', X * y_vals, self._coefs['J_y'], X * y_vals) * 0.5
-
+        return gamma_mat
+    
+    def _fit_solution_path_node(self, X, y, node_j, p, q, C_grid):
+        """
+        Fit solution path for node j across all lambdas (C values).
+        
+        Returns:
+            coefs: (n_features, L) coefficients for each lambda
+            intercepts: (L,) intercepts for each lambda
+        """
+        target = y[:, 0] if y.shape[1] == 1 else y[:, 0]  # Assuming single y for now
+        
+        # Create design matrix excluding node j
+        X_design = self._create_design_matrix(X, y, exclude_node=node_j)
+        
+        L = len(C_grid)
+        n_features = X_design.shape[1]
+        
+        coefs_all = np.zeros((n_features, L))
+        intercepts_all = np.zeros(L)
+        
+        for lambda_idx, C in enumerate(C_grid):
+            try:
+                with warnings.catch_warnings(record=True) as w:
+                    warnings.simplefilter("always")
+                    
+                    model = LogisticRegression(
+                        C=C, l1_ratio=1, penalty='l1', solver='saga',
+                        max_iter=1000, fit_intercept=True, 
+                        warm_start=(lambda_idx > 0)
+                    )
+                    
+                    # Warm start from previous lambda
+                    if lambda_idx > 0:
+                        model.coef_ = coefs_all[:, lambda_idx-1].reshape(1, -1)
+                        model.intercept_ = np.array([intercepts_all[lambda_idx-1]])
+                    
+                    model.fit(X_design, target)
+                    
+                    coefs_all[:, lambda_idx] = model.coef_[0]
+                    intercepts_all[lambda_idx] = model.intercept_[0]
+                    
+                    # Log convergence warnings
+                    if any(issubclass(w_.category, ConvergenceWarning) for w_ in w):
+                        logger.debug(f"Node {node_j}, lambda {lambda_idx}: "
+                                f"ConvergenceWarning (C={C:.2e})")
+            
+            except Exception as e:
+                logger.warning(f"Error fitting node {node_j}, lambda {lambda_idx}: {e}")
+                if lambda_idx > 0:
+                    coefs_all[:, lambda_idx] = coefs_all[:, lambda_idx-1]
+                    intercepts_all[lambda_idx] = intercepts_all[lambda_idx-1]
+        
+        return coefs_all, intercepts_all
+    
+    def _validtune_select(self, X_folds, y_folds, gamma_mat, p, q):
+        """
+        Select lambda using validtune: fold k validates with fold k+1.
+        """
+        K = len(X_folds)
+        L = max([gamma_mat[(k, j)][0].shape[1] for k in range(K) for j in range(p)])
+        
+        likeli = np.zeros((L, K))
+        
+        for k in range(K):
+            # Validate fold k with fold k+1 (circular)
+            test_k = (k + 1) % K
+            X_test = X_folds[test_k]
+            y_test = y_folds[test_k]
+            
+            for lambda_idx in range(L):
+                # Compute loss using coefficients from fold k, evaluated on fold test_k
+                loss_l = self._compute_loss_all_nodes(
+                    X_test, y_test, gamma_mat, k, lambda_idx, p, q
+                )
+                likeli[lambda_idx, k] = loss_l
+        
+        # Average loss across folds and select best lambda
+        avg_likeli = np.mean(likeli, axis=1)
+        lambda_opt_idx = np.argmin(avg_likeli)
+        
+        return lambda_opt_idx, likeli
+    
+    def _compute_loss_all_nodes(self, X, y, gamma_mat, fold_k, lambda_idx, p, q):
+        """Compute logistic loss for all nodes at a given lambda and fold."""
+        loss_total = 0.0
+        
+        for node_j in range(p):
+            coefs, intercepts = gamma_mat[(fold_k, node_j)]
+            
+            if lambda_idx >= coefs.shape[1]:
+                lambda_idx = coefs.shape[1] - 1
+            
+            coef_j = coefs[:, lambda_idx]
+            intercept_j = intercepts[lambda_idx]
+            
+            # Logistic loss for node j
+            X_design = self._create_design_matrix(X, y, exclude_node=node_j)
+            target_j = y[:, 0]  # Assuming single y
+            
+            # Predictions
+            z = X_design @ coef_j + intercept_j
+            proba_1 = 1.0 / (1.0 + np.exp(-z))
+            proba_1 = np.clip(proba_1, 1e-15, 1 - 1e-15)
+            
+            # Log-loss
+            loss = -(target_j * np.log(proba_1) + (1 - target_j) * np.log(1 - proba_1))
+            loss_total += loss.mean()
+        
+        return loss_total / p  # Average over nodes
+    
+    def _extract_coefficients_at_lambda(self, gamma_mat, lambda_idx, p, q):
+        """Extract J_0, J_y, h_0, h_y at optimal lambda."""
+        K = max(k for k, _ in gamma_mat.keys()) + 1
+        
+        J_0 = np.zeros((p, p))
+        J_y = np.zeros((p, p))
+        h_0 = np.zeros(p)
+        h_y = np.zeros(p)
+        
+        for node_j in range(p):
+            # Use first fold's coefficients at optimal lambda
+            coefs, intercepts = gamma_mat[(0, node_j)]
+            
+            if lambda_idx >= coefs.shape[1]:
+                lambda_idx = coefs.shape[1] - 1
+            
+            coef_j = coefs[:, lambda_idx]
+            intercept_j = intercepts[lambda_idx]
+            
+            # Extract: coef_j has structure [X_coefs, y_coef, X*y_coefs]
+            h_0[node_j] = intercept_j
+            
+            # X coefficients (first p entries)
+            J_0[node_j, :] = coef_j[:p]
+            
+            # y coefficient
+            h_y[node_j] = coef_j[p]
+            
+            # X*y interactions
+            J_y[node_j, :] = coef_j[p+1:p+1+p]
+        
+        return J_0, J_y, h_0, h_y
+    
+    def _refit_unpenalized(self, X, y, p, q, graph):
+        """
+        Refit without penalization on the selected graph.
+        """
+        logger.info("Refitting unpenalized model on selected graph...")
+        
+        J_0 = np.zeros((p, p))
+        J_y = np.zeros((p, p))
+        h_0 = np.zeros(p)
+        h_y = np.zeros(p)
+        
+        for node_j in tqdm(range(p), desc="Refitting nodes"):
+            target = y[:, 0]
+            
+            # Design matrix
+            X_design = self._create_design_matrix(X, y, exclude_node=node_j)
+            
+            # Get active neighbors from graph
+            active_neighbors = np.where(graph[node_j])[0]
+            
+            if len(active_neighbors) == 0:
+                # Isolated node: just fit intercept
+                model = LogisticRegression(
+                    C=np.inf, l1_ratio=0, penalty=None, solver='lbfgs',
+                    max_iter=1000, fit_intercept=True
+                )
+                model.fit(np.ones((len(y), 1)), target)
+                h_0[node_j] = model.intercept_[0]
+            else:
+                # Select columns corresponding to active neighbors
+                # Structure: [X, y, X*y]
+                cols_to_keep = list(active_neighbors) + [p]  # X coords + y
+                
+                # Add X*y interactions for active neighbors
+                for i, neighbor in enumerate(active_neighbors):
+                    cols_to_keep.append(p + 1 + neighbor)
+                
+                X_active = X_design[:, cols_to_keep]
+                
+                model = LogisticRegression(
+                    C=np.inf, l1_ratio=0, penalty=None, solver='lbfgs',
+                    max_iter=1000, fit_intercept=True
+                )
+                model.fit(X_active, target)
+                
+                coef = model.coef_[0]
+                h_0[node_j] = model.intercept_[0]
+                
+                # Extract coefficients
+                J_0[node_j, active_neighbors] = coef[:len(active_neighbors)]
+                h_y[node_j] = coef[len(active_neighbors)]
+                J_y[node_j, active_neighbors] = coef[len(active_neighbors)+1:]
+        
+        return J_0, J_y, h_0, h_y
+    
+    def _make_symmetric(self, J, criterion='min'):
+        """Symmetrize matrix using min (AND) or max (OR) rule."""
+        if criterion == 'min':
+            return J & J.T
         else:
-            return np.einsum('ij,jk-> i', X, self._coefs['h_0']) + np.einsum('ij,jk,ik-> i', X, self._coefs['J_0'], X) * 0.5
-
-    def probabilities(self, X: pd.DataFrame, y: str = None):
-        pass
+            return J | J.T
