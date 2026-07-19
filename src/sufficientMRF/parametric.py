@@ -47,7 +47,7 @@ class IsingModel(BaseMRF):
                                 falls on boundary
             max_retries: max retries if lambda is on boundary
         """
-        logger.info("Fitting Ising model with Chen-Levina approach...")
+        logger.info("Fitting Ising model")
         
         # Convert to numpy
         X_vals = X.values if hasattr(X, 'values') else np.asarray(X)
@@ -207,20 +207,23 @@ class IsingModel(BaseMRF):
     
     def _create_design_matrix(self, X, y, exclude_node=None):
         """
-        Create design matrix [X, y, X*y] excluding interactions for a specific node.
-        
-        If exclude_node=None, includes all.
+        Create design matrix [X, y, X*y] excluding a specific node.
+        Structure: [x_1, ..., x_{j-1}, x_{j+1}, ..., x_p, y, x_1*y, ..., x_{j-1}*y, x_{j+1}*y, ..., x_p*y]
         """
         n, p = X.shape
         q = y.shape[1]
         
-        # Start with X
-        parts = [X]
+        parts = []
+        
+        # Add X columns excluding node
+        for j in range(p):
+            if exclude_node is None or j != exclude_node:
+                parts.append(X[:, j:j+1])
         
         # Add y
         parts.append(y)
         
-        # Add X*y (Kronecker-like: each column of X multiplied by each column of y)
+        # Add X*y interactions excluding node
         for j in range(p):
             if exclude_node is None or j != exclude_node:
                 for k in range(q):
@@ -274,7 +277,7 @@ class IsingModel(BaseMRF):
                     warnings.simplefilter("always")
                     
                     model = LogisticRegression(
-                        C=C, l1_ratio=1, penalty='l1', solver='saga',
+                        C=C, l1_ratio=1, solver='saga',
                         max_iter=1000, fit_intercept=True, 
                         warm_start=(lambda_idx > 0)
                     )
@@ -368,7 +371,6 @@ class IsingModel(BaseMRF):
         h_y = np.zeros(p)
         
         for node_j in range(p):
-            # Use first fold's coefficients at optimal lambda
             coefs, intercepts = gamma_mat[(0, node_j)]
             
             if lambda_idx >= coefs.shape[1]:
@@ -377,17 +379,28 @@ class IsingModel(BaseMRF):
             coef_j = coefs[:, lambda_idx]
             intercept_j = intercepts[lambda_idx]
             
-            # Extract: coef_j has structure [X_coefs, y_coef, X*y_coefs]
             h_0[node_j] = intercept_j
             
-            # X coefficients (first p entries)
-            J_0[node_j, :] = coef_j[:p]
+            # Structure when exclude_node=node_j:
+            # [x_1,...,x_{j-1}, x_{j+1},...,x_p (p-1 total), 
+            #  y (q), 
+            #  x_1*y,...,x_{j-1}*y, x_{j+1}*y,...,x_p*y ((p-1)*q total)]
             
-            # y coefficient
-            h_y[node_j] = coef_j[p]
+            n_x = p - 1
+            n_y = q
+            n_xy = (p - 1) * q
             
-            # X*y interactions
-            J_y[node_j, :] = coef_j[p+1:p+1+p]
+            # Extract X coefficients and insert 0 for node_j
+            x_coefs = coef_j[:n_x]
+            J_0[node_j, :] = np.insert(x_coefs, node_j, 0)
+            
+            # Extract y coefficients
+            y_coefs = coef_j[n_x:n_x + n_y]
+            h_y[node_j] = y_coefs[0] if len(y_coefs) > 0 else 0
+            
+            # Extract X*y coefficients and insert 0 for node_j
+            xy_coefs = coef_j[n_x + n_y:n_x + n_y + n_xy]
+            J_y[node_j, :] = np.insert(xy_coefs, node_j, 0)
         
         return J_0, J_y, h_0, h_y
     
@@ -402,10 +415,10 @@ class IsingModel(BaseMRF):
         h_0 = np.zeros(p)
         h_y = np.zeros(p)
         
-        for node_j in tqdm(range(p), desc="Refitting nodes"):
+        for node_j in range(p):
             target = y[:, 0]
             
-            # Design matrix
+            # Design matrix (exclude node_j)
             X_design = self._create_design_matrix(X, y, exclude_node=node_j)
             
             # Get active neighbors from graph
@@ -414,24 +427,47 @@ class IsingModel(BaseMRF):
             if len(active_neighbors) == 0:
                 # Isolated node: just fit intercept
                 model = LogisticRegression(
-                    C=np.inf, l1_ratio=0, penalty=None, solver='lbfgs',
+                    C=np.inf, solver='lbfgs',
                     max_iter=1000, fit_intercept=True
                 )
                 model.fit(np.ones((len(y), 1)), target)
                 h_0[node_j] = model.intercept_[0]
             else:
-                # Select columns corresponding to active neighbors
-                # Structure: [X, y, X*y]
-                cols_to_keep = list(active_neighbors) + [p]  # X coords + y
+                # Map active neighbors to their positions in the reduced design matrix
+                # When exclude_node=node_j:
+                # - X columns: 0 to p-2 (p-1 total)
+                # - y columns: p-1 to p-1+q-1
+                # - X*y columns: p-1+q onwards
                 
-                # Add X*y interactions for active neighbors
-                for i, neighbor in enumerate(active_neighbors):
-                    cols_to_keep.append(p + 1 + neighbor)
+                cols_to_keep = []
+                
+                # Map neighbor indices to X columns in reduced matrix
+                for neighbor in active_neighbors:
+                    if neighbor < node_j:
+                        col_idx = neighbor
+                    else:
+                        col_idx = neighbor - 1  # shift down because node_j is excluded
+                    cols_to_keep.append(col_idx)
+                
+                # Add y column(s)
+                y_col_start = p - 1
+                cols_to_keep.extend(range(y_col_start, y_col_start + q))
+                
+                # Add X*y interaction columns for active neighbors
+                xy_col_start = p - 1 + q
+                for neighbor in active_neighbors:
+                    if neighbor < node_j:
+                        xy_col_idx = neighbor
+                    else:
+                        xy_col_idx = neighbor - 1
+                    # Each neighbor has q columns of interactions
+                    cols_to_keep.extend(range(xy_col_start + xy_col_idx * q, 
+                                            xy_col_start + (xy_col_idx + 1) * q))
                 
                 X_active = X_design[:, cols_to_keep]
                 
                 model = LogisticRegression(
-                    C=np.inf, l1_ratio=0, penalty=None, solver='lbfgs',
+                    C=np.inf, solver='lbfgs',
                     max_iter=1000, fit_intercept=True
                 )
                 model.fit(X_active, target)
@@ -439,16 +475,23 @@ class IsingModel(BaseMRF):
                 coef = model.coef_[0]
                 h_0[node_j] = model.intercept_[0]
                 
-                # Extract coefficients
-                J_0[node_j, active_neighbors] = coef[:len(active_neighbors)]
-                h_y[node_j] = coef[len(active_neighbors)]
-                J_y[node_j, active_neighbors] = coef[len(active_neighbors)+1:]
+                # Extract coefficients in correct order
+                n_neighbor_coefs = len(active_neighbors)
+                J_0[node_j, active_neighbors] = coef[:n_neighbor_coefs]
+                h_y[node_j] = coef[n_neighbor_coefs] if q > 0 else 0
+                J_y[node_j, active_neighbors] = coef[n_neighbor_coefs + q:n_neighbor_coefs + q + n_neighbor_coefs]
         
         return J_0, J_y, h_0, h_y
     
     def _make_symmetric(self, J, criterion='min'):
-        """Symmetrize matrix using min (AND) or max (OR) rule."""
+        """Symmetrize matrix preserving coefficient values."""
+        J_T = J.T
+        
         if criterion == 'min':
-            return J & J.T
+            # AND: keep value only if both are nonzero
+            result = np.where((J != 0) & (J_T != 0), (J + J_T) / 2, 0)
         else:
-            return J | J.T
+            # OR: keep value if any is nonzero
+            result = np.where((J != 0) | (J_T != 0), (J + J_T) / 2, 0)
+        
+        return result

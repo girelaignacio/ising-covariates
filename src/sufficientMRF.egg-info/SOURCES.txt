@@ -1,0 +1,14 @@
+LICENSE.md
+README.md
+pyproject.toml
+src/sufficientMRF/__init__.py
+src/sufficientMRF/base.py
+src/sufficientMRF/estimator.py
+src/sufficientMRF/ising.py
+src/sufficientMRF/nonparametric.py
+src/sufficientMRF/parametric.py
+src/sufficientMRF.egg-info/PKG-INFO
+src/sufficientMRF.egg-info/SOURCES.txt
+src/sufficientMRF.egg-info/dependency_links.txt
+src/sufficientMRF.egg-info/requires.txt
+src/sufficientMRF.egg-info/top_level.txt

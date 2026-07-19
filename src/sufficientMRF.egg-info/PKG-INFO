@@ -1,0 +1,18 @@
+Metadata-Version: 2.4
+Name: sufficientMRF
+Version: 0.1.0
+Summary: Estimate conditional discrete Markov Random Fields that can be specified as a sufficient dimension reduction of a binary variables of interest
+Author-email: Ignacio Girela <ignacio.girela@unc.edu.ar>
+Project-URL: Homepage, https://github.com/girelaignacio/sufficientMRF
+Classifier: Programming Language :: Python :: 3
+Classifier: License :: OSI Approved :: MIT License
+Classifier: Operating System :: OS Independent
+Classifier: Topic :: Scientific/Engineering :: Statistics
+Requires-Python: >=3.8
+Description-Content-Type: text/markdown
+License-File: LICENSE.md
+Requires-Dist: numpy>=1.20.0
+Requires-Dist: pandas>=1.3.0
+Requires-Dist: scikit-learn>=1.0.0
+Requires-Dist: tqdm>=4.60.0
+Dynamic: license-file
