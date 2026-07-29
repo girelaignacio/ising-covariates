@@ -3,6 +3,9 @@ import numpy as np
 import logging
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import StratifiedShuffleSplit
+from concurrent.futures import ProcessPoolExecutor
+from sklearn.model_selection import RepeatedKFold
+from functools import partial
 from tqdm import tqdm
 from multiprocessing import cpu_count
 import warnings
@@ -32,22 +35,19 @@ class IsingModel(BaseMRF):
         
         self._coefs = None
     
-    def fit(self, X, y, n_folds: int = None, lambda_grid=None, 
-            auto_expand_lambda=True, max_retries=3):
+    def fit(self, X, y, model_selection='kfold', **kwargs):
         """
-        Fit Ising model using Chen-Levina approach with replicas and validtune.
+        Fit Ising model using Chen-Levina approach.
         
         Args:
             X: (n, p) DataFrame or array with binary features
             y: (n,) or (n,1) Series or array with binary covariate
-            n_folds: number of cross-validation folds.
-            lambda_grid: grid of C values (inverse of lambda).
-                        If None, uses exponential grid [1e-4, 1e0]
-            auto_expand_lambda: if True, automatically expands grid if optimal lambda
-                                falls on boundary
-            max_retries: max retries if lambda is on boundary
+            model_selection: 'kfold' or 'stable'
+            **kwargs: 
+                For 'kfold': n_folds, lambda_grid, auto_expand_lambda, max_retries
+                For 'stable': PFER, n_partitions, pi_min, pi_max, seed
         """
-        logger.info("Fitting Ising model")
+        logger.info(f"Fitting Ising model with {model_selection} selection...")
         
         # Convert to numpy
         X_vals = X.values if hasattr(X, 'values') else np.asarray(X)
@@ -56,116 +56,17 @@ class IsingModel(BaseMRF):
         n, p = X_vals.shape
         q = y_vals.shape[1]
         
-        # --- 1. Adaptive number of folds ---
-        if n_folds is None:
-            n_folds = max(5, min(10, n // 500))
-        logger.info(f"Using {n_folds} disjoint data folds (n={n})")
-        
-        # --- 2. Create disjoint stratified folds ---
-        X_folds, y_folds = self._create_balanced_folds(
-            X_vals, y_vals, n_folds
-        )
-        
-        # --- 3. Lambda grid ---
-        lambda_grid = self._Ls if isinstance(self._Ls, (list, np.ndarray)) else None
-        if lambda_grid is None:
-            lambda_grid = self._create_lambda_grid(L=self._n_lambda)
-        C_grid = 1.0 / lambda_grid  # Convert to C (inverse of lambda)
-        L = len(C_grid)
-        
-        logger.info(f"Lambda grid: {len(lambda_grid)} values "
-                f"[{lambda_grid.min():.2e}, {lambda_grid.max():.2e}]")
-        
-        # --- 4. Fit solution path for each fold ---
-        # Shape: (n_features_per_node, L, n_folds, p)
-        gamma_mat = self._fit_all_folds(
-            X_folds, y_folds, p, q, C_grid
-        )
-        
-        # --- 5. Validtune: choose lambda ---
-        lambda_opt_idx, likeli = self._validtune_select(
-            X_folds, y_folds, gamma_mat, p, q
-        )
-        
-        # Check if lambda is at boundary
-        retry_count = 0
-        while (lambda_opt_idx == 0 or lambda_opt_idx == L - 1) and \
-                auto_expand_lambda and retry_count < max_retries:
-            
-            logger.warning(
-                f"Lambda optimal at boundary (idx={lambda_opt_idx}/{L-1}). "
-                f"Expanding grid and retrying (attempt {retry_count + 1}/{max_retries})..."
-            )
-            
-            # Expand grid
-            lambda_grid = self._expand_lambda_grid(
-                lambda_grid, direction='both' if lambda_opt_idx == 0 else 'upper'
-            )
-            C_grid = 1.0 / lambda_grid
-            L = len(C_grid)
-            
-            # Refit solution path
-            gamma_mat = self._fit_all_folds(
-                X_folds, y_folds, p, q, C_grid
-            )
-            
-            # Revalidate
-            lambda_opt_idx, likeli = self._validtune_select(
-                X_folds, y_folds, gamma_mat, p, q
-            )
-            
-            retry_count += 1
-        
-        if lambda_opt_idx == 0 or lambda_opt_idx == L - 1:
-            logger.warning(
-                f"Could not find interior optimum after {max_retries} attempts. "
-                f"Using boundary lambda (idx={lambda_opt_idx})."
-            )
-        
-        lambda_opt = lambda_grid[lambda_opt_idx]
-        C_opt = C_grid[lambda_opt_idx]
-        logger.info(f"Optimal lambda: {lambda_opt:.2e} (C={C_opt:.2e}, idx={lambda_opt_idx})")
-        
-        # --- 6. Extract penalized coefficients at optimal lambda ---
-        J_0_penalized, J_y_penalized, h_0_penalized, h_y_penalized = \
-            self._extract_coefficients_at_lambda(
-                gamma_mat, lambda_opt_idx, p, q
-            )
-        
-        # --- 7. Determine graph from penalized coefficients ---
-        graph_conserv  = (J_0_penalized + J_y_penalized) != 0
-        graph_nconserv = (J_0_penalized + J_y_penalized) != 0  # For now, same as conserv
-        # (symmetrization happens in refit)
-        
-        # --- 8. Refit without penalization on selected graph ---
-        J_0_refit, J_y_refit, h_0_refit, h_y_refit = \
-            self._refit_unpenalized(
-                X_vals, y_vals, p, q, graph_conserv
-            )
-        
-        # --- 9. Symmetrize and store coefficients ---
-        self._coefs_conserv = {
-            'J_0': self._make_symmetric(J_0_refit, criterion='min'),
-            'J_y': self._make_symmetric(J_y_refit, criterion='min'),
-            'h_0': h_0_refit.reshape(-1, 1),
-            'h_y': h_y_refit.reshape(-1, 1)
-        }
-        
-        self._coefs_nconserv = {
-            'J_0': self._make_symmetric(J_0_refit, criterion='max'),
-            'J_y': self._make_symmetric(J_y_refit, criterion='max'),
-            'h_0': h_0_refit.reshape(-1, 1),
-            'h_y': h_y_refit.reshape(-1, 1)
-        }
-        
-        self._graph_conserv  = (self._coefs_conserv['J_0']  + self._coefs_conserv['J_y'])  != 0
-        self._graph_nconserv = (self._coefs_nconserv['J_0'] + self._coefs_nconserv['J_y']) != 0
+        if model_selection == 'kfold':
+            self._fit_with_kfold(X_vals, y_vals, p, q, **kwargs)
+        elif model_selection == 'stable':
+            self._fit_with_stable(X_vals, y_vals, p, q, **kwargs)
+        else:
+            raise ValueError(f"Unknown model_selection: {model_selection}. "
+                            f"Choose 'kfold' or 'stable'.")
         
         self._is_fitted = True
         logger.info("Training completed successfully.")
-        
         return self
-    
     # ========== Helper methods ========== #
     
     def _create_balanced_folds(self, X, y, n_folds, random_state=42):
@@ -252,17 +153,81 @@ class IsingModel(BaseMRF):
         
         return gamma_mat
     
+    def _fit_with_kfold(self, X_vals, y_vals, p, q, 
+                        n_folds=None, lambda_grid=None,
+                        auto_expand_lambda=True, max_retries=3):
+        """Helper: Fit using K-fold validtune."""
+        
+        # --- 1. Adaptive number of folds ---
+        n = len(X_vals)
+        if n_folds is None:
+            n_folds = max(5, min(10, n // 500))
+        logger.info(f"Using {n_folds} disjoint data folds (n={n})")
+        
+        # --- 2. Create disjoint stratified folds ---
+        X_folds, y_folds = self._create_balanced_folds(X_vals, y_vals, n_folds)
+        
+        # --- 3. Lambda grid ---
+        if lambda_grid is None:
+            if hasattr(self, '_Ls') and isinstance(self._Ls, (list, np.ndarray)):
+                lambda_grid = self._Ls
+            else:
+                lambda_grid = self._create_lambda_grid(L=self._n_lambda)
+        
+        C_grid = 1.0 / lambda_grid
+        L = len(C_grid)
+        
+        logger.info(f"Lambda grid: {L} values [{lambda_grid.min():.2e}, {lambda_grid.max():.2e}]")
+        
+        # --- 4. Fit solution path for each fold ---
+        gamma_mat = self._fit_all_folds(X_folds, y_folds, p, q, C_grid)
+        
+        # --- 5. Validtune: choose lambda ---
+        lambda_opt_idx, likeli = self._validtune_select(X_folds, y_folds, gamma_mat, p, q)
+        
+        # --- 6. Auto-expand if at boundary ---
+        retry_count = 0
+        while (lambda_opt_idx == 0 or lambda_opt_idx == L - 1) and \
+            auto_expand_lambda and retry_count < max_retries:
+            
+            logger.warning(
+                f"Lambda at boundary (idx={lambda_opt_idx}/{L-1}). "
+                f"Expanding grid (attempt {retry_count + 1}/{max_retries})..."
+            )
+            
+            lambda_grid = self._expand_lambda_grid(
+                lambda_grid, direction='both' if lambda_opt_idx == 0 else 'upper'
+            )
+            C_grid = 1.0 / lambda_grid
+            L = len(C_grid)
+            
+            gamma_mat = self._fit_all_folds(X_folds, y_folds, p, q, C_grid)
+            lambda_opt_idx, likeli = self._validtune_select(X_folds, y_folds, gamma_mat, p, q)
+            
+            retry_count += 1
+        
+        if lambda_opt_idx == 0 or lambda_opt_idx == L - 1:
+            logger.warning(f"Could not find interior optimum. Using boundary lambda.")
+        
+        logger.info(f"Optimal lambda: {lambda_grid[lambda_opt_idx]:.2e} (idx={lambda_opt_idx})")
+        
+        # --- 7. Extract coefficients and refit ---
+        J_0_pen, J_y_pen, _, _ = self._extract_coefficients_at_lambda(gamma_mat, lambda_opt_idx, p, q)
+        graph = (J_0_pen + J_y_pen) != 0
+        
+        J_0_refit, J_y_refit, h_0_refit, h_y_refit = \
+            self._refit_unpenalized(X_vals, y_vals, p, q, graph)
+        
+        # --- 8. Store coefficients ---
+        self._store_coefficients(J_0_refit, J_y_refit, h_0_refit, h_y_refit)
+    
     def _fit_solution_path_node(self, X, y, node_j, p, q, C_grid):
         """
         Fit solution path for node j across all lambdas (C values).
-        
-        Returns:
-            coefs: (n_features, L) coefficients for each lambda
-            intercepts: (L,) intercepts for each lambda
         """
-        target = y[:, 0] if y.shape[1] == 1 else y[:, 0]  # Assuming single y for now
+        target = X[:, node_j]
         
-        # Create design matrix excluding node j
+        # Matriz de diseño excluyendo la columna node_j de X
         X_design = self._create_design_matrix(X, y, exclude_node=node_j)
         
         L = len(C_grid)
@@ -282,7 +247,6 @@ class IsingModel(BaseMRF):
                         warm_start=(lambda_idx > 0)
                     )
                     
-                    # Warm start from previous lambda
                     if lambda_idx > 0:
                         model.coef_ = coefs_all[:, lambda_idx-1].reshape(1, -1)
                         model.intercept_ = np.array([intercepts_all[lambda_idx-1]])
@@ -292,10 +256,8 @@ class IsingModel(BaseMRF):
                     coefs_all[:, lambda_idx] = model.coef_[0]
                     intercepts_all[lambda_idx] = model.intercept_[0]
                     
-                    # Log convergence warnings
                     if any(issubclass(w_.category, ConvergenceWarning) for w_ in w):
-                        logger.debug(f"Node {node_j}, lambda {lambda_idx}: "
-                                f"ConvergenceWarning (C={C:.2e})")
+                        logger.debug(f"Node {node_j}, lambda {lambda_idx}: ConvergenceWarning (C={C:.2e})")
             
             except Exception as e:
                 logger.warning(f"Error fitting node {node_j}, lambda {lambda_idx}: {e}")
@@ -495,3 +457,200 @@ class IsingModel(BaseMRF):
             result = np.where((J != 0) | (J_T != 0), (J + J_T) / 2, 0)
         
         return result
+    def _run_subsample_ising(self, b_idx, index_list, X_vals, y_vals, p, q, C_grid):
+        """
+        Ejecuta el fit del Ising Model nodo a nodo para el subsamble b 
+        a lo largo de toda la grilla de lambdas/C_grid.
+        
+        Retorna:
+            adj_matrices: np.ndarray booleano de forma (L, p, p)
+        """
+        # 1. Extraer los datos del subsamble b
+        sub_idx = index_list[b_idx]
+        X_sub = X_vals[sub_idx]
+        y_sub = y_vals[sub_idx]
+        
+        L = len(C_grid)
+        
+        # Dict para almacenar coeficientes e interceptos de cada nodo en este subsamble b
+        # Mantiene la estructura que espera tu `_extract_from_replica`
+        gamma_mat_sub = {}
+        
+        # 2. Ajustar el path de solución para CADA nodo en este subsamble
+        for node_j in range(p):
+            coefs, intercepts = self._fit_solution_path_node(
+                X=X_sub, y=y_sub, node_j=node_j, p=p, q=q, C_grid=C_grid
+            )
+            # Guardamos usando (b_idx, node_j) como clave
+            gamma_mat_sub[(b_idx, node_j)] = (coefs, intercepts)
+        
+        # 3. Construir la matriz de adyacencia simétrica para cada lambda (l_idx)
+        adj_matrices = np.zeros((L, p, p), dtype=bool)
+        
+        for l_idx in range(L):
+            # Usamos TU _extract_from_replica pasando el b_idx
+            J_0, J_y, _, _ = self._extract_from_replica(
+                gamma_mat=gamma_mat_sub, 
+                replica_k=b_idx, 
+                lambda_idx=l_idx, 
+                p=p, 
+                q=q
+            )
+            
+            # Unir la matriz de acoplamiento base (J_0) y la modulada por covariables (J_y)
+            # Una arista existe si hay efecto directo O interactivo con covariables
+            raw_graph = (np.abs(J_0) + np.abs(J_y)) > 1e-5
+            
+            # Eliminar la diagonal principal
+            np.fill_diagonal(raw_graph, False)
+            
+            # Simetrización mediante Regla AND (ambos nodos deben seleccionarse mutuamente)
+            # Si prefieres la regla OR, cambia a: raw_graph | raw_graph.T
+            sym_graph = raw_graph & raw_graph.T 
+            
+            adj_matrices[l_idx] = sym_graph
+            
+        return adj_matrices
+
+    def _extract_from_replica(self, gamma_mat, replica_k, lambda_idx, p, q):
+        """Extract J_0, J_y at a specific replica and lambda."""
+        J_0 = np.zeros((p, p))
+        J_y = np.zeros((p, p))
+        h_0 = np.zeros(p)
+        h_y = np.zeros(p)
+        
+        for node_j in range(p):
+            coefs, intercepts = gamma_mat[(replica_k, node_j)]
+            
+            if lambda_idx >= coefs.shape[1]:
+                lambda_idx = coefs.shape[1] - 1
+            
+            coef_j = coefs[:, lambda_idx]
+            intercept_j = intercepts[lambda_idx]
+            
+            h_0[node_j] = intercept_j
+            
+            n_x = p - 1
+            n_y = q
+            
+            x_coefs = coef_j[:n_x]
+            J_0[node_j, :] = np.insert(x_coefs, node_j, 0)
+            
+            h_y[node_j] = coef_j[n_x:n_x + n_y][0] if n_y > 0 else 0
+            
+            xy_coefs = coef_j[n_x + n_y:]
+            J_y[node_j, :] = np.insert(xy_coefs, node_j, 0)
+        
+        return J_0, J_y, h_0, h_y
+
+    def _fit_with_stable(self, X_vals, y_vals, p, q,
+                        PFER=0.1, n_partitions=100,
+                        pi_min=0.5, pi_max=0.9, seed=None):
+        """
+        Fit estable usando el framework de Stability Selection (Meinshausen & Bühlmann 2010).
+        """
+        n = len(X_vals)
+        n_edges = p * (p - 1) / 2 # Total de aristas posibles M
+        
+        # --- 1. Generar n/2 subsamples con RepeatedKFold ---
+        # n_splits=2 garantiza submuestras de tamaño aprox n/2
+        rkf = RepeatedKFold(n_splits=2, n_repeats=int(n_partitions // 2), random_state=seed)
+        index_list = [train_idx for train_idx, _ in rkf.split(X_vals)]
+        B = len(index_list)
+        
+        logger.info(f"Ejecutando Stability Selection con B={B} subsambles de tamaño n/2={n//2}")
+
+        # --- 2. Definir Grilla de C / Lambda ---
+        lambda_grid = self._create_lambda_grid(L=25)
+        C_grid = 1.0 / lambda_grid
+        L = len(C_grid)
+
+        # --- 3. Estimar grafos en paralelo para cada subsamble ---
+        fun_k = partial(self._run_subsample_ising, index_list=index_list, 
+                        X_vals=X_vals, y_vals=y_vals, p=p, q=q, C_grid=C_grid)
+        
+        if hasattr(self, 'n_jobs') and self.n_jobs > 1:
+            with ProcessPoolExecutor(max_workers=self.n_jobs) as executor:
+                results_subsample = list(executor.map(fun_k, range(B)))
+        else:
+            results_subsample = [fun_k(b_idx) for b_idx in range(B)]
+
+        # Shapes: (B, L, p, p)
+        # B: Subsamples, L: Lambdas, p: Nodos, p: Nodos
+        NE = np.stack(results_subsample, axis=0)
+
+        # --- 4. Frecuencia de Selección (Pi_hat) y q(lambda) ---
+        # Pi_hat(lambda_l, i, j): Frecuencia empírica con la que aparece la arista (i,j) en lambda_l
+        freq_selected = np.mean(NE, axis=0) # Shape: (L, p, p)
+        
+        # q_lambda: Número promedio de aristas seleccionadas por el modelo bajo el parámetro lambda
+        # Solo tomamos la parte triangular superior para no duplicar conteo de aristas no dirigidas
+        triu_indices = np.triu_indices(p, k=1)
+        
+        # Sumamos sobre las aristas únicas seleccionadas en cada subsamble y promediamos sobre B
+        edges_per_subsample = np.sum(NE[:, :, triu_indices[0], triu_indices[1]], axis=-1) # Shape: (B, L)
+        qhat_lambda = np.mean(edges_per_subsample, axis=0) # Shape: (L,)
+
+        # --- 5. Filtrado por Cotas PFER ---
+        q_min_val = np.sqrt(n_edges * PFER * (2 * pi_min - 1))
+        q_max_val = np.sqrt(n_edges * PFER * (2 * pi_max - 1))
+
+        assert q_min_val >= 0, f"q_min={q_min_val:.3f} < 0. Aumenta PFER o pi_min."
+        assert q_max_val < n_edges, f"q_max={q_max_val:.3f} > {n_edges}. Reduce PFER o pi_max."
+
+        # Aceptamos valores de lambda cuyo qhat está en el rango permitido
+        accepted_lambda = (qhat_lambda >= q_min_val) & (qhat_lambda <= q_max_val)
+        
+        if not np.any(accepted_lambda):
+            raise ValueError(
+                f"Ningún lambda generó un qhat en el rango [{q_min_val:.2f}, {q_max_val:.2f}]. "
+                f"Valores de qhat obtenidos: {qhat_lambda}. Modifica la grilla de lambdas/C."
+            )
+
+        # --- 6. Selección de Lambda óptimo o Máxima Estabilidad ---
+        # Filtramos solo los lambdas aceptados
+        valid_indices = np.where(accepted_lambda)[0]
+        
+        # Opción Teórica Estándar: Máxima probabilidad a lo largo de los lambdas aceptables
+        # Pi_max(i, j) = max_{lambda aceptado} Pi(lambda, i, j)
+        freq_max = np.max(freq_selected[valid_indices, :, :], axis=0) # Shape: (p, p)
+        
+        # Promedio del q en la zona aceptada para calcular el umbral teórico final
+        q_avg = np.mean(qhat_lambda[valid_indices])
+        threshold_opt = (1 + (q_avg**2) / (n_edges * PFER)) / 2
+        
+        # Aseguramos que el umbral esté al menos en 0.5 (teoría M&B)
+        threshold_opt = max(0.51, min(0.99, threshold_opt))
+
+        # --- 7. Grafo Final Estable ---
+        stable_graph = freq_max > threshold_opt
+        np.fill_diagonal(stable_graph, False)
+
+        logger.info(f"Stability selection completada. Umbral usado: {threshold_opt:.3f}. Aristas encontradas: {np.sum(stable_graph)//2}")
+
+        # --- 8. Refit no penalizado sobre la estructura encontrada ---
+        J_0_refit, J_y_refit, h_0_refit, h_y_refit = \
+            self._refit_unpenalized(X_vals, y_vals, p, q, stable_graph)
+
+        self._store_coefficients(J_0_refit, J_y_refit, h_0_refit, h_y_refit)
+        
+        return stable_graph
+    
+    def _store_coefficients(self, J_0, J_y, h_0, h_y):
+        """Store symmetrized coefficients."""
+        self._coefs_conserv = {
+            'J_0': self._make_symmetric(J_0, criterion='min'),
+            'J_y': self._make_symmetric(J_y, criterion='min'),
+            'h_0': h_0.reshape(-1, 1),
+            'h_y': h_y.reshape(-1, 1)
+        }
+        
+        self._coefs_nconserv = {
+            'J_0': self._make_symmetric(J_0, criterion='max'),
+            'J_y': self._make_symmetric(J_y, criterion='max'),
+            'h_0': h_0.reshape(-1, 1),
+            'h_y': h_y.reshape(-1, 1)
+        }
+        
+        self._graph_conserv  = (self._coefs_conserv['J_0']  + self._coefs_conserv['J_y'])  != 0
+        self._graph_nconserv = (self._coefs_nconserv['J_0'] + self._coefs_nconserv['J_y']) != 0
